@@ -158,6 +158,8 @@ pub struct TerminalState {
     pub state: AgentState,
     pub last_agent_state_change_seq: Option<u64>,
     pub last_agent_completion_seq: Option<u64>,
+    pub agent_activity: Option<crate::agent_activity::AgentActivity>,
+    pub(super) activity_baseline: Option<super::activity::RestoredActivityBaseline>,
     pub revision: u64,
     pub launch_argv: Option<Vec<String>>,
     pub respawn_shell_on_exit: bool,
@@ -201,6 +203,8 @@ impl TerminalState {
             state: AgentState::Unknown,
             last_agent_state_change_seq: None,
             last_agent_completion_seq: None,
+            agent_activity: None,
+            activity_baseline: None,
             revision: 0,
             launch_argv: None,
             respawn_shell_on_exit: false,
@@ -431,6 +435,7 @@ impl TerminalState {
         let previous_state = self.state;
         let previous_presentation = self.effective_presentation_for_state_at(previous_state, now);
         let previous_session = self.current_session_identity_for_persistence();
+        let previous_agent = self.observed_agent_kind();
         if let Some(status) = status {
             if !self.program_status_active() {
                 self.program_status_fallback_agent_label =
@@ -439,6 +444,12 @@ impl TerminalState {
             }
             self.program_status = Some(status);
             self.program_status_observed_at = Some(observed_at);
+            if !self.detected_state_observed_before_release_suppression(status.agent, observed_at) {
+                self.clear_full_lifecycle_hook_suppression_for_detected_agent(
+                    previous_agent,
+                    status.agent,
+                );
+            }
         } else {
             self.reset_program_status_at(observed_at);
         }
@@ -1104,7 +1115,7 @@ impl TerminalState {
 
         let known_agent = crate::detect::parse_agent_label(agent_label);
         let process_present = known_agent.is_some()
-            && self.detected_agent == known_agent
+            && self.observed_agent_kind() == known_agent
             && self.recent_agent_process_exit.is_none();
         let anchored_session_ref = self
             .hook_authority
@@ -1624,7 +1635,7 @@ impl TerminalState {
         let session_ref = session_ref?;
         let known_agent = crate::detect::parse_agent_label(&agent_label);
         let process_present = known_agent.is_some()
-            && self.detected_agent == known_agent
+            && self.observed_agent_kind() == known_agent
             && self.recent_agent_process_exit.is_none();
         let full_lifecycle_source =
             crate::detect::full_lifecycle_hook_authority(&source, &agent_label);
@@ -1850,8 +1861,13 @@ impl TerminalState {
         })
     }
 
+    fn observed_agent_kind(&self) -> Option<Agent> {
+        self.program_status
+            .map_or(self.detected_agent, |status| status.agent)
+    }
+
     fn known_agent_label_conflicts_with_detected_agent(&self, agent_label: &str) -> bool {
-        let Some(detected_agent) = self.detected_agent else {
+        let Some(detected_agent) = self.observed_agent_kind() else {
             return false;
         };
         crate::detect::parse_agent_label(agent_label)
@@ -1887,7 +1903,7 @@ impl TerminalState {
         agent_label: &str,
         session_ref: &crate::agent_resume::AgentSessionRef,
     ) -> bool {
-        let Some(detected_agent) = self.detected_agent else {
+        let Some(detected_agent) = self.observed_agent_kind() else {
             return false;
         };
         crate::detect::parse_agent_label(agent_label) == Some(detected_agent)
@@ -2197,7 +2213,8 @@ impl TerminalState {
     fn hook_authority_is_effective(&self, authority: &HookAuthority) -> bool {
         !crate::detect::full_lifecycle_hook_authority(&authority.source, &authority.agent_label)
             || crate::detect::parse_agent_label(&authority.agent_label).is_none_or(|agent| {
-                self.detected_agent == Some(agent) && self.recent_agent_process_exit.is_none()
+                self.observed_agent_kind() == Some(agent)
+                    && self.recent_agent_process_exit.is_none()
             })
     }
 
@@ -2512,6 +2529,8 @@ impl TerminalState {
         self.state = AgentState::Unknown;
         self.last_agent_state_change_seq = None;
         self.last_agent_completion_seq = None;
+        self.agent_activity = None;
+        self.activity_baseline = None;
         self.launch_argv = None;
         self.respawn_shell_on_exit = false;
         self.pending_agent_resume_plan = None;
@@ -2582,7 +2601,18 @@ impl TerminalState {
         now: Instant,
     ) -> Option<EffectiveStateChange> {
         let state = if let Some(status) = self.program_status {
-            status.state
+            if status.agent == Some(Agent::Pi)
+                && self.hook_authority.as_ref().is_some_and(|authority| {
+                    (authority.source.as_str(), authority.agent_label.as_str())
+                        == ("herdr:pi", "pi")
+                        && authority.state == AgentState::Blocked
+                        && self.hook_authority_is_effective(authority)
+                })
+            {
+                AgentState::Blocked
+            } else {
+                status.state
+            }
         } else if self.visible_blocker_overrides_hook() {
             AgentState::Blocked
         } else {
@@ -2676,6 +2706,110 @@ mod tests {
 
         terminal.set_program_status_at(None, now + Duration::from_millis(1));
         assert_eq!(terminal.state, AgentState::Idle);
+    }
+
+    #[test]
+    fn native_pi_status_preserves_session_identity_in_either_startup_order() {
+        use crate::agent_resume::AgentSessionRef;
+        let reference = AgentSessionRef::path(test_session_path("pi-start.jsonl")).unwrap();
+        let next = AgentSessionRef::path(test_session_path("pi-resume.jsonl")).unwrap();
+        for program_report_first in [true, false] {
+            let mut terminal = test_terminal();
+            let report = |terminal: &mut TerminalState| {
+                terminal.set_program_status_at(
+                    Some(ProgramStatus {
+                        state: AgentState::Idle,
+                        agent: Some(Agent::Pi),
+                    }),
+                    Instant::now(),
+                );
+            };
+            if program_report_first {
+                report(&mut terminal);
+            }
+            terminal.set_agent_session_ref_for_session_start(
+                "herdr:pi".into(),
+                "pi".into(),
+                Some(reference.clone()),
+                Some(1),
+                Some("startup".into()),
+            );
+            if !program_report_first {
+                assert!(!terminal.session_ref_is_current(&reference));
+                report(&mut terminal);
+            }
+            assert!(terminal.session_ref_is_current(&reference));
+            terminal
+                .set_hook_authority_with_session_ref(
+                    "herdr:pi".into(),
+                    "pi".into(),
+                    AgentState::Idle,
+                    None,
+                    Some(reference.clone()),
+                    Some(2),
+                )
+                .unwrap();
+            terminal.set_agent_session_ref_for_session_start(
+                "herdr:pi".into(),
+                "pi".into(),
+                Some(next.clone()),
+                Some(3),
+                Some("resume".into()),
+            );
+            assert!(terminal.session_ref_is_current(&next));
+            assert!(terminal
+                .set_hook_authority_with_session_ref(
+                    "herdr:pi".into(),
+                    "pi".into(),
+                    AgentState::Blocked,
+                    Some("old dialog".into()),
+                    Some(reference.clone()),
+                    Some(4),
+                )
+                .is_none());
+            assert!(terminal.session_ref_is_current(&next));
+            assert_eq!(terminal.state, AgentState::Idle);
+        }
+    }
+
+    #[test]
+    fn native_pi_status_honors_the_official_hooks_custom_dialogs_only() {
+        use crate::agent_resume::AgentSessionRef;
+        let mut terminal = test_terminal();
+        terminal.set_program_status_at(
+            Some(ProgramStatus {
+                state: AgentState::Working,
+                agent: Some(Agent::Pi),
+            }),
+            Instant::now(),
+        );
+        let session = AgentSessionRef::path(test_session_path("pi-dialog.jsonl")).unwrap();
+        terminal.set_agent_session_ref_for_session_start(
+            "herdr:pi".into(),
+            "pi".into(),
+            Some(session.clone()),
+            Some(1),
+            Some("startup".into()),
+        );
+        let report = |terminal: &mut TerminalState, state, seq| {
+            terminal.set_hook_authority_with_session_ref(
+                "herdr:pi".into(),
+                "pi".into(),
+                state,
+                None,
+                Some(session.clone()),
+                Some(seq),
+            )
+        };
+        report(&mut terminal, AgentState::Idle, 2).unwrap();
+        assert_eq!(terminal.state, AgentState::Working);
+        report(&mut terminal, AgentState::Blocked, 3).unwrap();
+        assert_eq!(terminal.state, AgentState::Blocked);
+        assert!(report(&mut terminal, AgentState::Idle, 2).is_none());
+        assert_eq!(terminal.state, AgentState::Blocked);
+        report(&mut terminal, AgentState::Working, 4).unwrap();
+        assert_eq!(terminal.state, AgentState::Working);
+        assert!(terminal.session_ref_is_current(&session));
     }
 
     #[test]
