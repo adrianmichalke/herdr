@@ -20,7 +20,7 @@ pub enum AgentState {
 }
 
 /// The root agent status a program reported through OSC 7501.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProgramStatus {
     pub state: AgentState,
     pub agent: Option<Agent>,
@@ -46,7 +46,7 @@ pub struct AgentDetection {
 }
 
 /// Which agent we detected running in a pane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Agent {
     Pi,
     Claude,
